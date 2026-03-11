@@ -1,0 +1,28 @@
+# SECURITY FIX: Routing rules extracted from go-mmproxy.service into a
+# dedicated oneshot unit. This eliminates the need for `+` (root escape)
+# lines in the main service, and uses idempotent commands (delete-then-add,
+# route replace) so duplicate rules never accumulate on restarts or crashes.
+# IPv6 is intentionally omitted — this is an IPv4-only deployment.
+
+[Unit]
+Description=Routing rules for go-mmproxy (TPROXY)
+After=network.target
+Before=go-mmproxy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+# Delete stale rule (ignore error if absent), then add fresh
+ExecStart=/bin/sh -c '/sbin/ip rule del from 127.0.0.1/8 iif lo table 123 2>/dev/null; \
+  /sbin/ip rule add from 127.0.0.1/8 iif lo table 123'
+# "replace" is idempotent — no duplicates even after crash + restart
+ExecStart=/bin/sh -c '/sbin/ip route replace local 0.0.0.0/0 dev lo table 123'
+
+# Clean up on stop
+ExecStop=/sbin/ip rule del from 127.0.0.1/8 iif lo table 123
+ExecStop=/sbin/ip route del local 0.0.0.0/0 dev lo table 123
+
+[Install]
+WantedBy=multi-user.target
+

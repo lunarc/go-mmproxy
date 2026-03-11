@@ -12,10 +12,17 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/kzemek/go-mmproxy/utils"
+	"github.com/lunarc/go-mmproxy/utils"
 )
 
 func readRemoteAddrPROXYv2(ctrlBuf []byte, protocol utils.Protocol) (saddr, daddr netip.AddrPort, data []byte, resultErr error) {
+	// SECURITY FIX: Added explicit length check before accessing byte 12.
+	// A truncated packet could cause an out-of-bounds read / panic.
+	if len(ctrlBuf) < 16 {
+		resultErr = fmt.Errorf("PROXYv2 header too short: need 16 bytes, got %d", len(ctrlBuf))
+		return
+	}
+
 	if (ctrlBuf[12] >> 4) != 2 {
 		resultErr = fmt.Errorf("unknown protocol version %d", ctrlBuf[12]>>4)
 		return
@@ -49,8 +56,28 @@ func readRemoteAddrPROXYv2(ctrlBuf []byte, protocol utils.Protocol) (saddr, dadd
 		return
 	}
 
+	// SECURITY FIX: Validate minimum address block sizes before reading
+	// port and IP fields. The original code accessed ctrlBuf[24:] (IPv4)
+	// or ctrlBuf[48:] (IPv6) without checking that the buffer and the
+	// declared dataLen are large enough, which could panic on crafted
+	// packets with a valid magic header but truncated address data.
+	isIPv4 := ctrlBuf[13]>>4 == 0x1
+	if isIPv4 {
+		// IPv4: 4+4 bytes addresses + 2+2 bytes ports = 12 bytes minimum
+		if int(dataLen) < 12 {
+			resultErr = fmt.Errorf("PROXYv2 IPv4 address block too short: need 12 bytes, got %d", dataLen)
+			return
+		}
+	} else {
+		// IPv6: 16+16 bytes addresses + 2+2 bytes ports = 36 bytes minimum
+		if int(dataLen) < 36 {
+			resultErr = fmt.Errorf("PROXYv2 IPv6 address block too short: need 36 bytes, got %d", dataLen)
+			return
+		}
+	}
+
 	var sport, dport uint16
-	if ctrlBuf[13]>>4 == 0x1 { // IPv4
+	if isIPv4 {
 		reader = bytes.NewReader(ctrlBuf[24:])
 	} else {
 		reader = bytes.NewReader(ctrlBuf[48:])
@@ -68,12 +95,13 @@ func readRemoteAddrPROXYv2(ctrlBuf []byte, protocol utils.Protocol) (saddr, dadd
 		return
 	}
 	if dport == 0 {
-		resultErr = fmt.Errorf("invalid destination port %d", sport)
+		// BUGFIX: Error message previously printed `sport` instead of `dport`.
+		resultErr = fmt.Errorf("invalid destination port %d", dport)
 		return
 	}
 
 	var srcIP, dstIP netip.Addr
-	if ctrlBuf[13]>>4 == 0x1 { // IPv4
+	if isIPv4 {
 		srcIP, _ = netip.AddrFromSlice(ctrlBuf[16:20])
 		dstIP, _ = netip.AddrFromSlice(ctrlBuf[20:24])
 	} else {
@@ -130,7 +158,8 @@ func readRemoteAddrPROXYv1(ctrlBuf []byte) (saddr, daddr netip.AddrPort, data []
 		return
 	}
 	if dport <= 0 || dport > 65535 {
-		resultErr = fmt.Errorf("invalid destination port %d", sport)
+		// BUGFIX: Error message previously printed `sport` instead of `dport`.
+		resultErr = fmt.Errorf("invalid destination port %d", dport)
 		return
 	}
 	srcIP, err := netip.ParseAddr(src)

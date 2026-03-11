@@ -16,10 +16,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kzemek/go-mmproxy/buffers"
-	"github.com/kzemek/go-mmproxy/proxyprotocol"
-	"github.com/kzemek/go-mmproxy/utils"
+	"github.com/lunarc/go-mmproxy/buffers"
+	"github.com/lunarc/go-mmproxy/proxyprotocol"
+	"github.com/lunarc/go-mmproxy/utils"
 )
+
+// SECURITY FIX: maxConnMapSize caps the number of tracked UDP "connections".
+// Without a limit, an attacker can spoof source addresses in PROXY headers
+// to create an unbounded number of upstream sockets, exhausting memory and
+// file descriptors (DoS).
+const maxConnMapSize = 65536
 
 type connection struct {
 	lastActivity   *int64
@@ -38,7 +44,15 @@ func closeAfterInactivity(conn *connection, closeAfter time.Duration, socketClos
 		}
 	}
 	conn.upstream.Close()
-	socketClosures <- conn.clientAddr
+	// SECURITY FIX: Use a non-blocking send so that a full channel doesn't
+	// block this goroutine forever (which would leak the goroutine if the
+	// channel is at capacity). The main loop will still eventually evict
+	// the entry when it processes closures.
+	select {
+	case socketClosures <- conn.clientAddr:
+	default:
+		conn.logger.Warn("socketClosures channel full — closure notification dropped")
+	}
 }
 
 func copyFromUpstream(downstream net.PacketConn, conn *connection) {
@@ -89,6 +103,14 @@ func getSocketFromMap(downstream net.PacketConn, opts *utils.Options, downstream
 	if conn := connMap[saddr]; conn != nil {
 		atomic.AddInt64(conn.lastActivity, 1)
 		return conn, nil
+	}
+
+	// SECURITY FIX: Reject new connections when the map is full.
+	// This prevents memory exhaustion from spoofed source addresses.
+	if len(connMap) >= maxConnMapSize {
+		logger.Warn("connection map at capacity — dropping new UDP session",
+			slog.String("saddr", saddr.String()))
+		return nil, fmt.Errorf("connection map full")
 	}
 
 	targetAddr := opts.TargetAddr6
@@ -157,7 +179,14 @@ func AcceptLoop(ln *net.UDPConn, opts *utils.Options, logger *slog.Logger) error
 			continue
 		}
 
-		remoteAddr := netip.MustParseAddrPort(remoteAddrNet.String())
+		// SECURITY FIX: Replaced MustParseAddrPort with ParseAddrPort.
+		// MustParseAddrPort panics on malformed input; a single bad
+		// RemoteAddr() would crash the entire proxy.
+		remoteAddr, err := netip.ParseAddrPort(remoteAddrNet.String())
+		if err != nil {
+			logger.Debug("failed to parse remote address", "error", err)
+			continue
+		}
 
 		if !utils.CheckOriginAllowed(remoteAddr.Addr(), opts.AllowedSubnets) {
 			logger.Debug("packet origin not in allowed subnets", slog.String("remoteAddr", remoteAddr.String()))

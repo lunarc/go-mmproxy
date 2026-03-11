@@ -14,7 +14,18 @@ services:
       context: ../
       dockerfile: docker-example/Dockerfile
     command: ./go-mmproxy -l 0.0.0.0:1234 -4 10.5.5.2:9000 -p tcp -v 2 -mark 123
-    privileged: true
+    # SECURITY FIX: Replaced `privileged: true` with specific Linux
+    # capabilities. Running privileged grants the container ALL host
+    # capabilities plus full device access — far more than go-mmproxy
+    # needs. Least-privilege: only NET_ADMIN and NET_RAW are required
+    # for transparent proxying and iptables manipulation.
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    # SECURITY FIX: Sysctls scoped to this container only; avoids the
+    # need for host-level privilege to set route_localnet.
+    sysctls:
+      - net.ipv4.conf.all.route_localnet=1
     networks:
       backend:
         ipv4_address: 10.5.5.3

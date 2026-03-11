@@ -34,6 +34,12 @@ type Options struct {
 	ListenTransparent  bool
 }
 
+// SECURITY FIX: TimeNow and TimeZero are thin wrappers used by the TCP
+// handler to set and clear read deadlines for the PROXY-header phase.
+// Factored here so they can be replaced in tests if needed.
+func TimeNow() time.Time  { return time.Now() }
+func TimeZero() time.Time { return time.Time{} }
+
 func CheckOriginAllowed(remoteIP netip.Addr, allowedSubnets []netip.Prefix) bool {
 	if len(allowedSubnets) == 0 {
 		return true

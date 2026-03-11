@@ -13,14 +13,19 @@ import (
 	"net"
 	"net/netip"
 	"os"
+
+	// SECURITY FIX: Added os/signal and syscall for graceful shutdown.
+	// Without signal handling, SIGTERM/SIGINT cause an abrupt exit that
+	// can leak file descriptors and leave iptables routes orphaned.
+	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/kzemek/go-mmproxy/tcp"
-	"github.com/kzemek/go-mmproxy/udp"
-	"github.com/kzemek/go-mmproxy/utils"
+	"github.com/lunarc/go-mmproxy/tcp"
+	"github.com/lunarc/go-mmproxy/udp"
+	"github.com/lunarc/go-mmproxy/utils"
 )
 
 var protocolStr string
@@ -76,7 +81,7 @@ func listen(ctx context.Context, listenerNum int, parentLogger *slog.Logger, wg 
 	}
 
 	if err := doListen(ctx, &listenConfig, logger); err != nil {
-		logger.Error("lister error", slog.Any("error", err))
+		logger.Error("listener error", slog.Any("error", err))
 	}
 }
 
@@ -94,6 +99,15 @@ func doListenTCP(ctx context.Context, listenConfig *net.ListenConfig, logger *sl
 		return err
 	}
 	defer ln.Close()
+	// SECURITY FIX: Close the listener when the context is cancelled
+	// (SIGTERM/SIGINT). Without this, AcceptLoop blocks on ln.Accept()
+	// forever and the process only terminates when systemd sends SIGKILL
+	// after TimeoutStopSec expires, defeating the purpose of graceful
+	// shutdown entirely.
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
 	logger.Info("listening")
 	return tcp.AcceptLoop(ln, &opts, logger)
 }
@@ -104,6 +118,11 @@ func doListenUDP(ctx context.Context, listenConfig *net.ListenConfig, logger *sl
 		return err
 	}
 	defer ln.Close()
+	// SECURITY FIX: Same ctx-driven close for UDP listener.
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
 	logger.Info("listening")
 	return udp.AcceptLoop(ln, &opts, logger)
 }
@@ -145,7 +164,13 @@ func main() {
 
 	if allowedSubnetsPath != "" {
 		if err := loadAllowedSubnets(logger); err != nil {
-			logger.Error("failed to load allowed subnets file", "path", allowedSubnetsPath, "error", err)
+			// SECURITY FIX: Previously this only logged the error and continued,
+			// which meant the proxy would run with NO subnet restrictions if the
+			// file was missing or malformed — effectively becoming an open proxy.
+			// Now we fatal-exit so the misconfiguration is immediately visible.
+			logger.Error("failed to load allowed subnets file — refusing to start",
+				"path", allowedSubnetsPath, "error", err)
+			os.Exit(1)
 		}
 	}
 
@@ -203,12 +228,17 @@ func main() {
 	}
 	opts.UDPCloseAfter = time.Duration(udpCloseAfterInt) * time.Second
 
+	// SECURITY FIX: Added signal-aware context so that SIGTERM / SIGINT
+	// trigger a graceful shutdown instead of an abrupt process kill.
+	// This ensures listeners close cleanly and systemd ExecStopPost
+	// commands have a consistent state to clean up.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	wg := sync.WaitGroup{}
-	ctxs := make([]context.Context, listeners)
-	for i := range ctxs {
-		ctxs[i] = context.Background()
+	for i := 0; i < listeners; i++ {
 		wg.Add(1)
-		go listen(ctxs[i], i, logger, &wg)
+		go listen(ctx, i, logger, &wg)
 	}
 
 	wg.Wait()

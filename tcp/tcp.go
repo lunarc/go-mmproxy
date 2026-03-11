@@ -13,15 +13,26 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/kzemek/go-mmproxy/buffers"
-	"github.com/kzemek/go-mmproxy/proxyprotocol"
-	"github.com/kzemek/go-mmproxy/utils"
+	"github.com/lunarc/go-mmproxy/buffers"
+	"github.com/lunarc/go-mmproxy/proxyprotocol"
+	"github.com/lunarc/go-mmproxy/utils"
 )
+
+// SECURITY FIX: headerReadTimeout limits how long we wait for the PROXY
+// protocol header on a new connection. Without this, a slow-loris style
+// attacker can open thousands of connections that never send data, exhausting
+// file descriptors and memory (DoS).
+const headerReadTimeout = 10 // seconds
 
 func copyData(dst net.Conn, src net.Conn, ch chan<- error) {
 	_, err := io.Copy(dst, src)
 	if err == nil {
-		dst.(*net.TCPConn).CloseWrite()
+		// SECURITY FIX: Guard the type assertion with a comma-ok check.
+		// If dst is not a *net.TCPConn (e.g. wrapped conn), the original
+		// bare assertion would panic and crash the entire process.
+		if tc, ok := dst.(*net.TCPConn); ok {
+			tc.CloseWrite()
+		}
 	}
 	ch <- err
 }
@@ -29,7 +40,15 @@ func copyData(dst net.Conn, src net.Conn, ch chan<- error) {
 func handleConnection(conn net.Conn, opts *utils.Options, logger *slog.Logger) {
 	defer conn.Close()
 
-	remoteAddr := netip.MustParseAddrPort(conn.RemoteAddr().String())
+	// SECURITY FIX: Replaced MustParseAddrPort with ParseAddrPort.
+	// MustParseAddrPort panics on malformed input; a single bad
+	// RemoteAddr() string would crash the entire proxy process.
+	remoteAddr, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		logger.Debug("failed to parse remote address",
+			"error", err, slog.Bool("dropConnection", true))
+		return
+	}
 
 	logger = logger.With(slog.String("remoteAddr", remoteAddr.String()),
 		slog.String("localAddr", conn.LocalAddr().String()))
@@ -50,10 +69,23 @@ func handleConnection(conn net.Conn, opts *utils.Options, logger *slog.Logger) {
 		}
 	}()
 
+	// SECURITY FIX: Set a deadline for reading the PROXY protocol header.
+	// This prevents slow-loris attacks where a client connects but never
+	// sends the header, tying up a goroutine and file descriptor forever.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.SetReadDeadline(utils.TimeNow().Add(headerReadTimeout * 1e9))
+	}
+
 	n, err := conn.Read(buffer)
 	if err != nil {
 		logger.Debug("failed to read PROXY header", "error", err, slog.Bool("dropConnection", true))
 		return
+	}
+
+	// SECURITY FIX: Clear the read deadline after the header has been read
+	// so that the data-forwarding phase is not affected by the timeout.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		tc.SetReadDeadline(utils.TimeZero())
 	}
 
 	saddr, daddr, restBytes, err := proxyprotocol.ReadRemoteAddr(buffer[:n], utils.TCP)
@@ -100,16 +132,22 @@ func handleConnection(conn net.Conn, opts *utils.Options, logger *slog.Logger) {
 		logger.Debug("successfully established upstream connection")
 	}
 
-	if err := conn.(*net.TCPConn).SetNoDelay(true); err != nil {
-		logger.Debug("failed to set nodelay on downstream connection", "error", err, slog.Bool("dropConnection", true))
-	} else if opts.Verbose > 1 {
-		logger.Debug("successfully set NoDelay on downstream connection")
+	// SECURITY FIX: Comma-ok assertions consistent with the F11 fix applied
+	// to copyData. Bare assertions would panic if conn is ever wrapped.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		if err := tc.SetNoDelay(true); err != nil {
+			logger.Debug("failed to set nodelay on downstream connection", "error", err, slog.Bool("dropConnection", true))
+		} else if opts.Verbose > 1 {
+			logger.Debug("successfully set NoDelay on downstream connection")
+		}
 	}
 
-	if err := upstreamConn.(*net.TCPConn).SetNoDelay(true); err != nil {
-		logger.Debug("failed to set nodelay on upstream connection", "error", err, slog.Bool("dropConnection", true))
-	} else if opts.Verbose > 1 {
-		logger.Debug("successfully set NoDelay on upstream connection")
+	if tc, ok := upstreamConn.(*net.TCPConn); ok {
+		if err := tc.SetNoDelay(true); err != nil {
+			logger.Debug("failed to set nodelay on upstream connection", "error", err, slog.Bool("dropConnection", true))
+		} else if opts.Verbose > 1 {
+			logger.Debug("successfully set NoDelay on upstream connection")
+		}
 	}
 
 	for len(restBytes) > 0 {
